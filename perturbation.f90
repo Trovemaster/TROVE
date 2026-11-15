@@ -16638,7 +16638,10 @@ module perturbation
             !
           endif 
           !
-          if (.not.job%IOextF_divide .and. .not.job%IOextF_stream) write(chkptIO) 'End external field'
+          if (.not.job%IOextF_divide .and. .not.job%IOextF_stream) then
+            write(chkptIO) 'End external field'
+            close(chkptIO,status='keep')
+          endif
           !
         endif
         !
@@ -18000,7 +18003,10 @@ module perturbation
             !
           endif 
           !
-          if (.not.job%IOextF_divide .and. .not.job%IOextF_stream) write(chkptIO) 'End external field'
+          if (.not.job%IOextF_divide .and. .not.job%IOextF_stream) then
+            write(chkptIO) 'End external field'
+            close(chkptIO,status='keep')
+          endif
           !
         endif
         !
@@ -19823,7 +19829,10 @@ module perturbation
           !
           deallocate(extF_t)
           call ArrayStop('extF-fields')
-          if (.not.job%IOextF_divide .and. .not.job%IOextF_stream) write(chkptIO) 'End external field'
+          if (.not.job%IOextF_divide .and. .not.job%IOextF_stream) then
+            write(chkptIO) 'End external field'
+            close(chkptIO,status='keep')
+          endif
           !
           if (job%verbose>=2) write(out,"('...done!')")
           !
@@ -25651,6 +25660,8 @@ end subroutine read_contr_matelem_expansion_classN
          !
          ideg(:) = PT%Index_deg(icase)%icoeffs(:,ib)
          !
+         iterm = 0
+         !
          do icontr = 1,size(PT%icontr_cnu,dim=2)
            !
            !cnu_t(1:PT%Nclasses) = PT%icontr_cnu(1:PT%Nclasses,icontr)
@@ -25665,6 +25676,18 @@ end subroutine read_contr_matelem_expansion_classN
            endif
            !
          enddo
+         !
+         ! each J/=0 contracted function must have its J=0 counterpart, otherwise its matrix elements
+         ! would be silently taken from a wrong J=0 function
+         !
+         if (iterm==0) then
+           write(out,"(/'find_groundstate_icontr: no J=0 counterpart for the contracted function icase = ',i0,', ib = ',i0)") icase,ib
+           write(out,"('  cnu  = ',30(1x,i0))") cnu(1:PT%Nclasses)
+           write(out,"('  ideg = ',30(1x,i0))") ideg(1:PT%Nclasses)
+           write(out,"('  The J=0 indices (icontr_cnu, icontr_ideg) stored in ',a,' do not match the current contracted basis')") &
+                 trim(job%kinetmat_file)
+           stop 'find_groundstate_icontr: no J=0 counterpart for a J/=0 contracted function'
+         endif
          !
          PT%icase2icontr(icase,ib) = iterm
          PT%icontr2icase(iterm,1) = icase
@@ -37187,6 +37210,15 @@ end subroutine read_contr_matelem_expansion_classN
         !
       case ('SAVE')
         !
+        ! the stored J=0 indices must describe the current contracted basis
+        ! (e.g. a single class after the conversion to the J=0 representation)
+        !
+        if (size(PT%icontr_cnu,dim=1)/=PT%Nclasses+1.or.size(PT%icontr_cnu,dim=2)<Maxcontracts) then
+          write(out,"('PTstore_icontr_cnu: icontr_cnu(0:',i0,',1:',i0,') is inconsistent with Nclasses = ',i0,', Ncontr = ',i0)") &
+                size(PT%icontr_cnu,dim=1)-1,size(PT%icontr_cnu,dim=2),PT%Nclasses,Maxcontracts
+          stop 'PTstore_icontr_cnu: icontr_cnu is inconsistent with the contracted basis'
+        endif
+        !
         write(iunit) Maxcontracts
         !
         write(iunit) 'icontr_cnu'
@@ -37323,6 +37355,30 @@ end subroutine read_contr_matelem_expansion_classN
         call ArrayStart('dvr-fields-kindex',alloc,size(contr(1)%dvr_kindex),kind(contr(1)%dvr_kindex))
         !
        endif 
+       !
+       ! One-step J=0 conversion (EIGENFUNC SAVE CONVERT): unlike the two-step route (MATELEM CONVERT),
+       ! PTsymmetrization is not repeated for the new single-class J=0 basis. Therefore the J=0 bookkeeping
+       ! tables PT%icontr_cnu/PT%icontr_ideg, which PTstore_icontr_cnu writes to j0_matelem.chk and which
+       ! find_groundstate_icontr uses at J>0, would still describe the original (multi-class) contracted basis.
+       ! Redefine them for the J=0 eigen-basis in the same way as PTsymmetrization does at J=0:
+       ! class 0 = the only J=0 rotational function, class 1 = (J=0 level, degenerate component).
+       !
+       if (job%convert_model_j0) then
+         !
+         allocate (PT%icontr_cnu(0:1,nroots),PT%icontr_ideg(0:1,nroots),stat=alloc)
+         if (alloc/=0) then
+            write (out,"(' Error ',i9,' trying to allocate icontr_cnu for the J=0 representation')") alloc
+            stop 'PTdefine_contr_from_eigenvect, icontr_cnu -  out of memory'
+         end if
+         call ArrayStart('PT%contractive_space',alloc,size(PT%icontr_cnu),kind(PT%icontr_cnu))
+         call ArrayStart('PT%contractive_space',alloc,size(PT%icontr_ideg),kind(PT%icontr_ideg))
+         !
+         PT%icontr_cnu(0,1:nroots)  = 1
+         PT%icontr_ideg(0,1:nroots) = 1
+         PT%icontr_cnu(1,1:nroots)  = contr(1)%ilevel(1:nroots)
+         PT%icontr_ideg(1,1:nroots) = contr(1)%ideg(1:nroots)
+         !
+       endif
        !
        ! Saving the contracted basis set vectors and all auxilery informaion.
        !
@@ -41403,7 +41459,10 @@ end subroutine combinations
           !
           deallocate(extF_t)
           call ArrayStop('extF-fields')
-          if (.not.job%IOextF_divide .and. .not.job%IOextF_stream) write(chkptIO) 'End external field'
+          if (.not.job%IOextF_divide .and. .not.job%IOextF_stream) then
+            write(chkptIO) 'End external field'
+            close(chkptIO,status='keep')
+          endif
           !
           if (job%verbose>=2) write(out,"('...done!')")
           !
