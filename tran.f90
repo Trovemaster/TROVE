@@ -1804,7 +1804,7 @@ contains
           !
           ! Prepare the checkpoint file
           !
-          job_is ='external field contracted matrix elements for J=0'
+          job_is ='external field J=0 eigen-vib. matrix elements'
           call IOStart(trim(job_is),chkptIO)
           !
           open(chkptIO,form='unformatted',action='write',position='rewind',status='replace',file=job%exteigen_file)
