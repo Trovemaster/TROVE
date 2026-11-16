@@ -2878,7 +2878,8 @@ module perturbation
 
     real(ark) ,allocatable        :: tmat(:,:,:)
     integer(ik),allocatable       :: count_index(:,:),count_degen(:),numpoints(:)
-    real(ark),allocatable         :: chi_t(:,:,:),transform_t(:),transform_maxval(:),fv(:)
+    real(ark),allocatable         :: chi_t(:,:,:),transform_t(:),transform_maxval(:),fv(:),f_prim_cache(:,:,:)
+    logical                       :: f_prim_cached
     real(ark)                     :: characters(sym%Nclasses)
 
     integer(ik),parameter         :: Nr_t = 2         ! (2*Nr_t+1) Number of points in the polinom interpolation
@@ -3554,6 +3555,8 @@ module perturbation
        iroot_t = 0 
        icount = 1
        iattempts = 0
+       f_prim_cached = .false.
+       if (allocated(f_prim_cache)) deallocate(f_prim_cache)
        !
        icount_loop : do while(icount<=Ncount.and.iattempts<=maxattempts)
          !
@@ -3578,117 +3581,77 @@ module perturbation
          !
          info = 0
          !
-         do ideg=1,Nelem
-           !
-           if (job%sym_C) exit
-           !
-           do ioper = 1,sym%Noper
-             do jpoint=1,mpoints
-               !
-               fv = 0
-               !
-               !$omp parallel do private(k,nu,f_prim,i,imode,ispecies,xval,ipoint_t,v,r_t,func_t,fval,df_t,kroot) &
-               !$omp& shared(fv) schedule(dynamic) reduction(max:info) reduction(.and.:PTuse_gauss_quadrature)
-               loop_sampling: do k = 1,dimen
-                 !
-                 nu(:) = PT%active_space%icoeffs(:,k)
-                 !
-                 ! primitive basis contribution
-                 !
-                 f_prim = 1.0_ark
-                 !
-                 do i = 1,PT%mode_iclass(iclasses)
-                    !
-                    imode = PT%mode_class(iclasses,i)
-                    ispecies = PT%Mspecies(imode)
-                    !
-                    xval = chi_t(imode,ioper,jpoint) 
-                    !
-                    if (job%bset_prop(imode)%numerical) then
-                      !
-                      ipoint_t = nint( ( xval-job%bset(imode)%borders(1) )/rhostep(imode),kind=ik )
-                      !
-                      if (ipoint_t>job%bset(imode)%npoints.or.ipoint_t<0) then 
-                         !
+         if (.not.job%sym_C) then
+           if (.not.f_prim_cached .or. .not.allocated(f_prim_cache) .or. size(f_prim_cache,dim=3)<mpoints) then
+             if (allocated(f_prim_cache)) deallocate(f_prim_cache)
+             allocate(f_prim_cache(dimen,sym%Noper,mpoints),stat=alloc)
+             f_prim_cache = 0.0_ark
+             do ioper = 1,sym%Noper
+               do jpoint = 1,mpoints
+                 loop_sampling: do k = 1,dimen
+                   nu(:) = PT%active_space%icoeffs(:,k)
+                   f_prim = 1.0_ark
+                   do i = 1,PT%mode_iclass(iclasses)
+                     imode = PT%mode_class(iclasses,i)
+                     ispecies = PT%Mspecies(imode)
+                     xval = chi_t(imode,ioper,jpoint)
+                     if (job%bset_prop(imode)%numerical) then
+                       ipoint_t = nint( ( xval-job%bset(imode)%borders(1) )/rhostep(imode),kind=ik )
+                       if (ipoint_t>job%bset(imode)%npoints.or.ipoint_t<0) then
                          info = max(info,1)
-                         !
                          fval = 0
-                         ! 
                          if (job%verbose>=5) write(out,"('PTcontr..: sampling geometry is out of range ',i0)") ipoint_t
                          PTuse_gauss_quadrature = .false.
-                         !
                          cycle loop_sampling
-                         !
-                      endif 
-                      !
-                      do v = -Nr_t,Nr_t
-                        !
-                        r_t(v)=job%bset(imode)%borders(1) + rhostep(imode)*real(ipoint_t+v,ark)
-                        !
-                      enddo
-                      !
-                      func_t(-Nr_t:Nr_t) = bs_funct(ispecies)%coeffs(nu(imode),ipoint_t-Nr_t:ipoint_t+Nr_t)
-                      !
-                      call polintark(r_t,func_t,xval,fval,df_t)
-                      !
-                      if (df_t>100.0*sqrt(small_)) then
-                         !
+                       endif
+                       do v = -Nr_t,Nr_t
+                         r_t(v)=job%bset(imode)%borders(1) + rhostep(imode)*real(ipoint_t+v,ark)
+                       enddo
+                       func_t(-Nr_t:Nr_t) = bs_funct(ispecies)%coeffs(nu(imode),ipoint_t-Nr_t:ipoint_t+Nr_t)
+                       call polintark(r_t,func_t,xval,fval,df_t)
+                       if (df_t>100.0*sqrt(small_)) then
                          info = max(info,1)
-                         ! 
-                         write(out,"('PTcontr..: Error in polint is too large: ',g18.8,'; id,iop,jpoint,k,i= ',5i8)") & 
-                                      df_t,ideg,ioper,jpoint,k,i
-
+                         write(out,"('PTcontr..: Error in polint is too large: ',g18.8,'; iop,jpoint,k,i= ',4i8)") &
+                                      df_t,ioper,jpoint,k,i
                          write(my_fmt_,'(a,i0,a)') "(g18.8,2x,",2*Nr_t+1,"g18.8)"
                          write(out,my_fmt_) xval,bs_funct(ispecies)%coeffs(nu(imode),ipoint_t-Nr_t:ipoint_t+Nr_t)
-                         !
                          PTuse_gauss_quadrature = .false.
-                         !
-                      endif 
-                      !
-                    elseif (trim(bs_t(imode)%type)=='HARMONIC'.or.trim(bs_t(imode)%type)=='NORMAL') then 
-                      !
-                      fval = Harmonic_oscillator(xval,nu(imode))
-                      !
-                    else
-                      !
-                      write(out,"('PTcontracted_prediag: this basis set is not defined ',a)") trim(bs_t(imode)%type)
-                      stop 'PTcontracted_prediag: not implemented coord. type for the symmetry block'
-                      !
-                    endif 
-                    !
-                    f_prim = f_prim*fval
-                    !
-                 enddo
-                 !
-                 kroot = count_index(icount,ideg)
-                 !
-                 fv(k) = PT%Htotal%coeffs(k,kroot)*f_prim
-                 !
-               enddo loop_sampling
-               !$omp end parallel do
-               !
-               transform(ioper,ideg,jpoint) = sum(fv(1:dimen))
-               !
-               if (info/=0) then 
-                  !
-                  if (iattempts>=maxattempts) then
-                    write(out,"('PTcontracted_prediag: optimal sample points not found after ',i8,' attempts')") iattempts
-                    stop 'PTcontracted_prediag: not possible to select optimal points'
-                  endif
-                  !
-                  call PTselect_sample_points(iclasses,mpoints,mpoints_dvr,Nr_t,rhostep,chi_t,ierror)
-                  !
-                  iattempts = iattempts + 1
-                  !
-                  if (job%verbose>=4) write(out,"(28x,'attempt # ',i4,' sampling points again')") iattempts
-                  !
-                  cycle icount_loop
-                  !
-               endif 
-               !
-             enddo 
-           enddo 
-         enddo 
+                       endif
+                     elseif (trim(bs_t(imode)%type)=='HARMONIC'.or.trim(bs_t(imode)%type)=='NORMAL') then
+                       fval = Harmonic_oscillator(xval,nu(imode))
+                     else
+                       write(out,"('PTcontracted_prediag: this basis set is not defined ',a)") trim(bs_t(imode)%type)
+                       stop 'PTcontracted_prediag: not implemented coord. type for the symmetry block'
+                     endif
+                     f_prim = f_prim*fval
+                   enddo
+                   f_prim_cache(k,ioper,jpoint) = f_prim
+                 enddo loop_sampling
+                 if (info/=0) then
+                   if (iattempts>=maxattempts) then
+                     write(out,"('PTcontracted_prediag: optimal sample points not found after ',i8,' attempts')") iattempts
+                     stop 'PTcontracted_prediag: not possible to select optimal points'
+                   endif
+                   call PTselect_sample_points(iclasses,mpoints,mpoints_dvr,Nr_t,rhostep,chi_t,ierror)
+                   f_prim_cached = .false.
+                   iattempts = iattempts + 1
+                   if (job%verbose>=4) write(out,"(28x,'attempt # ',i4,' sampling points again')") iattempts
+                   cycle icount_loop
+                 endif
+               enddo
+             enddo
+             f_prim_cached = .true.
+           endif
+           !
+           do ideg=1,Nelem
+             kroot = count_index(icount,ideg)
+             do ioper = 1,sym%Noper
+               do jpoint=1,mpoints
+                 transform(ioper,ideg,jpoint) = sum(PT%Htotal%coeffs(1:dimen,kroot)*f_prim_cache(1:dimen,ioper,jpoint))
+               enddo
+             enddo
+           enddo
+         endif 
          !
          if (job%verbose>=6) call TimerStop('Contract: The points')
          !
@@ -3727,6 +3690,7 @@ module perturbation
            endif
            !
            call PTselect_sample_points(iclasses,mpoints,mpoints_dvr,Nr_t,rhostep,chi_t,ierror)
+           f_prim_cached = .false.
            !
            iattempts = iattempts + 1
            !
@@ -3937,15 +3901,12 @@ module perturbation
                endif 
                !contr(iclasses)%eigen(ilevel)%vect(:,kdeg) = contr(iclasses)%eigen(ilevel)%vect(:,kdeg)/sqrt(f_value)
 
-               !$omp parallel do private(ib) schedule(dynamic)
-               do ib = 1,dimen
-                 !
-                 contr(iclasses)%eigen(ilevel)%vect(ib,kdeg) = contr(iclasses)%eigen(ilevel)%vect(ib,kdeg)/sqrt(f_value)
-                 !
-               enddo
-               !$omp end parallel do
+               contr(iclasses)%eigen(ilevel)%vect(1:dimen,kdeg) = contr(iclasses)%eigen(ilevel)%vect(1:dimen,kdeg)/sqrt(f_value)
                !
                do jlevel = 1,ilevel
+                 !
+                 if (trove%triatom_sing_resolve .and. &
+                     contr(iclasses)%eigen(jlevel)%lquant /= contr(iclasses)%eigen(ilevel)%lquant) cycle
                  !
                  do jdeg=1,contr(iclasses)%eigen(jlevel)%degeneracy
                    !
@@ -3964,13 +3925,7 @@ module perturbation
                       endif 
                        !f_value = dot_product(cf%vect(:,kdeg),contr(iclasses)%eigen(jlevel)%vect(:,jdeg))
                        !
-                       !$omp parallel do private(ib) schedule(dynamic)
-                       do ib = 1,dimen
-                         !
-                         cf%vect(ib,kdeg) = cf%vect(ib,kdeg) - f_value*contr(iclasses)%eigen(jlevel)%vect(ib,jdeg)
-                         !
-                       enddo
-                       !$omp end parallel do
+                       cf%vect(1:dimen,kdeg) = cf%vect(1:dimen,kdeg) - f_value*contr(iclasses)%eigen(jlevel)%vect(1:dimen,jdeg)
                        !
                        !f_value = dot_product(cf%vect(:,kdeg),cf%vect(:,kdeg))
                        !
@@ -3984,13 +3939,7 @@ module perturbation
                          !
                        endif 
                        !
-                       !$omp parallel do private(ib) schedule(dynamic)
-                       do ib = 1,dimen
-                         !
-                         cf%vect(ib,kdeg) = cf%vect(ib,kdeg)/sqrt(f_value)
-                         !
-                       enddo
-                       !$omp end parallel do
+                       cf%vect(1:dimen,kdeg) = cf%vect(1:dimen,kdeg)/sqrt(f_value)
                        !
                      endif
                      !
@@ -4209,6 +4158,7 @@ module perturbation
        if (job%verbose>=6) write(out,"(/'Number of roots  after deinit: ',i8)") contr(1)%nroots 
        !
        if (allocated(fv)) deallocate(fv)
+       if (allocated(f_prim_cache)) deallocate(f_prim_cache)
        if (allocated(sample_vector)) deallocate(sample_vector)
        if (allocated(transform)) deallocate(transform)
        if (allocated(tmat)) deallocate(tmat)
@@ -18245,6 +18195,10 @@ module perturbation
         integer(ik) :: iroot_i(PT%Nclasses),jroot_j(PT%Nclasses)
         real(rk),allocatable    :: prod_vec(:)
         integer(ik),allocatable :: n_mask(:),mask_terms(:,:),sym_mask(:),coeff_bucket(:),head_bucket(:),next_in_bucket(:)
+        logical     :: use_kblock,use_kblock_n
+        integer(ik) :: kmax_b,k_b,np_k,nr_k,np_k_max,nr_k_max,p1,p2,r1,r2
+        integer(ik),allocatable :: k_prim_n(:),k_root_n(:),np_k_arr(:),nr_k_arr(:),idx_p_k(:,:),idx_r_k(:,:)
+        real(rk),allocatable    :: tmat_k(:,:,:),mat_k_buf(:,:)
         double precision,parameter :: alpha = 1.0d0,beta=0.0d0
         !
         scale_val = 1.0_rk
@@ -18302,6 +18256,9 @@ module perturbation
           op0 = -1_ik
         endif
         !
+        use_kblock_n = .false.
+        kmax_b = job%bset(0)%range(2)
+        !
         do iclasses = 1,PT%Nclasses
           !
           nroots  = contr(iclasses)%nroots
@@ -18313,6 +18270,69 @@ module perturbation
           !
           allocate(mat_(nroots,nroots),stat=alloc)
           call ArrayStart('calc_contract_matrix_elements_III:mat_',alloc,size(mat_),kind(f_t))
+          !
+          use_kblock = .false.
+          if (iclasses == PT%Nclasses .and. trove%triatom_sing_resolve .and. kmax_b > 0 .and. &
+              count(job%bset_prop(:)%singular) < 2 .and. &
+              (is_poten .or. is_gvib .or. (is_extf .and. (trim(extF%ftype)=='POTENTIAL' .or. trim(extF%ftype)=='POTEN')))) then
+            allocate(k_prim_n(dimen_p), k_root_n(nroots), np_k_arr(0:kmax_b), nr_k_arr(0:kmax_b), stat=alloc)
+            do iprim = 1, dimen_p
+              k_prim_n(iprim) = mod(contr(iclasses)%prim_bs%icoeffs(PT%Nmodes, iprim), kmax_b + 1)
+            enddo
+            do iroot = 1, nroots
+              k_root_n(iroot) = contr(iclasses)%eigen(contr(iclasses)%ilevel(iroot))%lquant
+            enddo
+            if (all(k_prim_n >= 0 .and. k_prim_n <= kmax_b) .and. all(k_root_n >= 0 .and. k_root_n <= kmax_b)) then
+              max_off_s = 0.0_rk
+              !$omp parallel do private(iroot,iprim) reduction(max:max_off_s)
+              do iroot = 1, nroots
+                do iprim = 1, dimen_p
+                  if (k_prim_n(iprim) /= k_root_n(iroot)) then
+                    max_off_s = max(max_off_s, abs(tmat(iclasses)%coeffs(iprim, iroot)))
+                  endif
+                enddo
+              enddo
+              !$omp end parallel do
+              if (max_off_s <= 1.0d-14) then
+                use_kblock = .true.
+                use_kblock_n = .true.
+                np_k_max = 1
+                nr_k_max = 1
+                do k_b = 0, kmax_b
+                  np_k_arr(k_b) = count(k_prim_n == k_b)
+                  nr_k_arr(k_b) = count(k_root_n == k_b)
+                  np_k_max = max(np_k_max, np_k_arr(k_b))
+                  nr_k_max = max(nr_k_max, nr_k_arr(k_b))
+                enddo
+                allocate(idx_p_k(np_k_max, 0:kmax_b), idx_r_k(nr_k_max, 0:kmax_b), &
+                         tmat_k(np_k_max, nr_k_max, 0:kmax_b), mat_k_buf(nr_k_max, nr_k_max), stat=alloc)
+                tmat_k = 0.0_rk
+                do k_b = 0, kmax_b
+                  p1 = 0
+                  do iprim = 1, dimen_p
+                    if (k_prim_n(iprim) == k_b) then
+                      p1 = p1 + 1
+                      idx_p_k(p1, k_b) = iprim
+                    endif
+                  enddo
+                  r1 = 0
+                  do iroot = 1, nroots
+                    if (k_root_n(iroot) == k_b) then
+                      r1 = r1 + 1
+                      idx_r_k(r1, k_b) = iroot
+                    endif
+                  enddo
+                  do r1 = 1, nr_k_arr(k_b)
+                    iroot = idx_r_k(r1, k_b)
+                    do p1 = 1, np_k_arr(k_b)
+                      iprim = idx_p_k(p1, k_b)
+                      tmat_k(p1, r1, k_b) = tmat(iclasses)%coeffs(iprim, iroot)
+                    enddo
+                  enddo
+                enddo
+              endif
+            endif
+          endif
           !
           ! Check whether k(im1:im2)==0 (no derivatives on im1:im2) is algebraically c0 * Identity on 1D primitive basis
           class_id0_ok(iclasses) = .false.
@@ -18381,6 +18401,57 @@ module perturbation
              endif
              !
              if (job%verbose>=4) call TimerStart('contract_matrix')
+             !
+             if (use_kblock) then
+               mat_ = 0.0_rk
+               max_abs_me = 0.0_rk
+               max_off_s = 0.0_rk
+               if (job%verbose>=4) call TimerStop('contract_matrix')
+               if (job%verbose>=4) call TimerStart('contract_matrix_dgemm')
+               do k_b = 0, kmax_b
+                 np_k = np_k_arr(k_b)
+                 nr_k = nr_k_arr(k_b)
+                 if (np_k <= 0 .or. nr_k <= 0) cycle
+                 !$omp parallel do private(p1,p2,iprim,jprim,nu_i,nu_j,me6_val) shared(me_t)
+                 do p2 = 1, np_k
+                   jprim = idx_p_k(p2, k_b)
+                   nu_j(im1:im2+1) = contr(iclasses)%prim_bs%icoeffs(im1:im2+1, jprim)
+                   do p1 = 1, np_k
+                     iprim = idx_p_k(p1, k_b)
+                     nu_i(im1:im2+1) = contr(iclasses)%prim_bs%icoeffs(im1:im2+1, iprim)
+                     me6_val = fl%coeff(iterm, nu_i(PT%Nmodes), nu_j(PT%Nmodes))
+                     if (me6_val /= 0.0_rk) then
+                       me_t(p1, p2) = func(iterm, im1, im2, nu_i, nu_j, k, k1, k2) * me6_val
+                     else
+                       me_t(p1, p2) = 0.0_rk
+                     endif
+                   enddo
+                 enddo
+                 !$omp end parallel do
+                 call dgemm('T','N',nr_k,np_k,np_k,alpha,tmat_k(1,1,k_b),np_k_max,&
+                             me_t,dimen_p_max,beta,mat_t,nroots_max)
+                 call dgemm('N','N',nr_k,nr_k,np_k,alpha,mat_t,nroots_max,&
+                             tmat_k(1,1,k_b),np_k_max,beta,mat_k_buf,nr_k_max)
+                 do r2 = 1, nr_k
+                   jroot = idx_r_k(r2, k_b)
+                   do r1 = 1, nr_k
+                     iroot = idx_r_k(r1, k_b)
+                     val_me = mat_k_buf(r1, r2)
+                     mat_(iroot, jroot) = val_me
+                     if (abs(val_me) > max_abs_me) max_abs_me = abs(val_me)
+                     if (iroot /= jroot .and. abs(val_me) > max_off_s) max_off_s = abs(val_me)
+                   enddo
+                 enddo
+               enddo
+               mat_tt(iclasses)%coeff3d(iterm,:,:) = mat_
+               if (max_abs_me == 0.0_rk) then
+                 term_zero(iterm) = .true.
+               elseif (max_off_s > 1.0d-12*max_abs_me .and. iclasses <= 30) then
+                 term_active_mask(iterm) = ibset(term_active_mask(iterm), iclasses - 1)
+               endif
+               if (job%verbose>=4) call TimerStop('contract_matrix_dgemm')
+               cycle
+             endif
              !
              if (iclasses/=PT%Nclasses) then 
                !
@@ -18497,6 +18568,12 @@ module perturbation
           !
           deallocate(mat_)
           call ArrayStop('calc_contract_matrix_elements_III:mat_')
+          if (allocated(idx_p_k)) deallocate(idx_p_k)
+          if (allocated(idx_r_k)) deallocate(idx_r_k)
+          if (allocated(tmat_k)) deallocate(tmat_k)
+          if (allocated(mat_k_buf)) deallocate(mat_k_buf)
+          if (allocated(np_k_arr)) deallocate(np_k_arr)
+          if (allocated(nr_k_arr)) deallocate(nr_k_arr)
           !
         enddo
         !
@@ -18551,6 +18628,7 @@ module perturbation
         !
         use_mask_table = (Nclasses <= MAX_MASK_CLASSES)
         nbuckets = 1
+        if (use_mask_table .and. use_kblock_n) nbuckets = kmax_b + 1
         n_bclasses = 0
         if (use_mask_table) then
           nmasks = ishft(1_ik, Nclasses)
@@ -18589,7 +18667,11 @@ module perturbation
             allocate(coeff_bucket(Maxcontracts), head_bucket(nbuckets), next_in_bucket(Maxcontracts), stat=alloc)
             !$omp parallel do private(icoeff,ibc,b_idx) shared(coeff_bucket) schedule(static)
             do icoeff = 1, Maxcontracts
-              b_idx = 1
+              if (use_kblock_n) then
+                b_idx = 1 + k_root_n(icoeff2iroot(Nclasses, icoeff))
+              else
+                b_idx = 1
+              endif
               do ibc = 1, n_bclasses
                 b_idx = b_idx + (icoeff2iroot(bclasses(ibc), icoeff) - 1) * bstrides(ibc)
               enddo
@@ -18728,6 +18810,8 @@ module perturbation
         if (allocated(next_in_bucket)) deallocate(next_in_bucket)
         !
   900   continue
+        if (allocated(k_prim_n)) deallocate(k_prim_n)
+        if (allocated(k_root_n)) deallocate(k_root_n)
         deallocate(me_t)
         call ArrayStop('calc_contract_matrix_elements_III:me_t')
         !
@@ -33908,8 +33992,9 @@ end subroutine read_contr_matelem_expansion_classN
     real(rk) :: mat_elem,MaxEigenvects,termvalue,ZPE,mat_elem_
     !
     double precision :: vrange(2)
-    real(rk),allocatable :: b(:),a(:,:),c(:,:),d(:,:),e(:)
-    integer  :: nroot_t,lquant,Nmodes1,itrial
+    real(rk),allocatable :: b(:),a(:,:),c(:,:),d(:,:),e(:),a_k(:,:),b_k(:),a_out(:,:),vec_tmp(:)
+    integer(ik),allocatable :: idx_k(:)
+    integer  :: nroot_t,nroot_k,dim_k,lquant,Nmodes1,itrial
     double precision,allocatable :: work(:)
     integer,allocatable :: iwork(:)
     integer          :: info,lwork,liwork
@@ -34232,9 +34317,57 @@ end subroutine read_contr_matelem_expansion_classN
             rng = 'A'
          endif 
          !
-         call lapack_syevr(a(1:dimen,1:dimen),b(1:dimen),rng,iroots=nroot_t,vrange=vrange) 
-         !
-         nroots= nroot_t 
+         if (trove%triatom_sing_resolve .and. kmax>0 .and. PT%range(2,Nmodes)>0) then
+            allocate(a_out(dimen,dimen),idx_k(dimen),vec_tmp(dimen),stat=alloc)
+            a_out = 0.0_rk
+            b = 0.0_rk
+            nroots = 0
+            do k_i = 0,kmax
+               dim_k = 0
+               do i = 1,dimen
+                  if (mod(PT%active_space%icoeffs(Nmodes,i),kmax+1)==k_i) then
+                     dim_k = dim_k + 1
+                     idx_k(dim_k) = i
+                  endif
+               enddo
+               if (dim_k<=0) cycle
+               allocate(a_k(dim_k,dim_k),b_k(dim_k),stat=alloc)
+               do j = 1,dim_k
+                  do i = 1,dim_k
+                     a_k(i,j) = a(idx_k(i),idx_k(j))
+                  enddo
+               enddo
+               b_k = 0.0_rk
+               call lapack_syevr(a_k(1:dim_k,1:dim_k),b_k(1:dim_k),rng,iroots=nroot_k,vrange=vrange)
+               if (nroot_k>0) then
+                  b(nroots+1:nroots+nroot_k) = b_k(1:nroot_k)
+                  do j = 1,nroot_k
+                     do i = 1,dim_k
+                        a_out(idx_k(i),nroots+j) = a_k(i,j)
+                     enddo
+                  enddo
+                  nroots = nroots + nroot_k
+               endif
+               deallocate(a_k,b_k)
+            enddo
+            ! Sort combined roots in ascending energy order
+            do i = 1,nroots-1
+               j = i + minloc(b(i:nroots),dim=1) - 1
+               if (j/=i) then
+                  termvalue = b(i)
+                  b(i) = b(j)
+                  b(j) = termvalue
+                  vec_tmp(1:dimen) = a_out(1:dimen,i)
+                  a_out(1:dimen,i) = a_out(1:dimen,j)
+                  a_out(1:dimen,j) = vec_tmp(1:dimen)
+               endif
+            enddo
+            a(1:dimen,1:dimen) = a_out(1:dimen,1:dimen)
+            deallocate(a_out,idx_k,vec_tmp)
+         else
+            call lapack_syevr(a(1:dimen,1:dimen),b(1:dimen),rng,iroots=nroot_t,vrange=vrange) 
+            nroots= nroot_t 
+         endif
          !
        end select 
        !

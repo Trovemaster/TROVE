@@ -137,7 +137,11 @@ contains
            !
            if (Nentries==0) cycle
            !
-           Jeigenvec_unit(jind,igamma) = TReigenvec_unit(jind,Jval,igamma)
+           if (trim(job%IOfitpot_action)/='READ') then
+             Jeigenvec_unit(jind,igamma) = TReigenvec_unit(jind,Jval,igamma)
+           else
+             Jeigenvec_unit(jind,igamma) = -1
+           endif
          enddo
        enddo
        !
@@ -557,16 +561,13 @@ contains
        !
        if (fitting%robust>small_) then
          !
-         sigma = 1.0_rk
+         sigma = 0.0_rk
          !
-         do i=1,npts
-           if (wtall(i)>small_) sigma(i) = sigma(i)/sqrt(wtall(i))
-           !if (wtall(i)>small_) sigma(i) = sigma(i)/sqrt(fitting%obs(i)%weight)
+         do i=1,en_npts
+           if (wtall(i)>small_ .and. fitting%obs(i)%weight>small_) then
+             sigma(i) = fitting%robust/sqrt(fitting%obs(i)%weight)
+           endif
          enddo
-         !
-         wtsum = 1.0_rk ! sqrt(sum(sigma(1:en_npts)**2))
-         !
-         sigma(:) = sigma(:)*fitting%robust/wtsum
          !
        endif 
        !
@@ -1410,7 +1411,7 @@ contains
                !
                if (fitting%robust>small_) then
                  !
-                 call robust_fit(numpar,fitting%robust,sigma(1:npts),eps(1:npts),wtall(1:npts))
+                 call robust_fit(numpar,a_wats,sigma(1:npts),eps(1:npts),wtall(1:npts))
                  !
                  ssq=sum(eps(1:npts)*eps(1:npts)*wtall(1:npts))
                  !
@@ -1978,6 +1979,8 @@ contains
          allocate (sigma(npts),stat=info)
          call ArrayStart('eps',info,size(sigma),kind(sigma))
          !
+         a_wats = fitting%watson
+         !
        endif 
        !
        ! The last object to allocate - the lapack related work array
@@ -2039,15 +2042,13 @@ contains
        !
        if (fitting%robust>small_) then
          !
-         sigma = 1.0_rk
+         sigma = 0.0_rk
          !
-         do i=1,npts
-           if (wtall(i)>small_) sigma(i) = sigma(i)/sqrt(wtall(i))
+         do i=1,en_npts
+           if (wtall(i)>small_ .and. fitting%obs(i)%weight>small_) then
+             sigma(i) = fitting%robust/sqrt(fitting%obs(i)%weight)
+           endif
          enddo
-         !
-         wtsum = 1.0_rk ! sqrt(sum(sigma(1:en_npts)**2))
-         !
-         sigma(:) = sigma(:)*fitting%robust/wtsum
          !
        endif 
        !
@@ -2955,16 +2956,20 @@ contains
       !
       if (job%verbose>=4) write(out,"('Watson parameter =',f18.8)") a_wats
       ! 
-      !  adjusting the weights  
+      !  adjusting the weights for experimental energies while preserving FIT_FACTOR balance
       ! 
-      do nrow=1,npts
-         if (wt(nrow)>small_) wt(nrow) = 1.0_rk/( sigma(nrow)**2 + a_wats*eps(nrow)**2 )
+      i = min(npts, fitting%Nenergies)
+      wtsum = sum(wt(1:i))
+      do nrow=1,i
+         if (wt(nrow)>small_ .and. sigma(nrow)>small_) then
+            wt(nrow) = fitting%obs(nrow)%weight / ( 1.0_rk + a_wats*(eps(nrow)/sigma(nrow))**2 )
+         endif
       enddo 
       ! 
-      ! "re-normalizing" the weight factors
+      ! re-normalizing the experimental weight factors to preserve total experimental share wtsum
       !
-      wtsum = sum(wt(1:npts))
-      wt(1:npts) = wt(1:npts)/wtsum
+      da1 = sum(wt(1:i))
+      if (da1>small_) wt(1:i) = wt(1:i)*(wtsum/da1)
       !
       if (job%verbose>=4) write(out,"('... done!')")
       !
@@ -4618,11 +4623,13 @@ contains
                      ktau = sym%maxdegen*(k-1)+itau
                      sub_n = psi_cache(isym,jind)%ktau_nnz(ktau)
                      if (sub_n < 1) cycle
+                     !$omp parallel do private(i1,i2) shared(pot_sub,poten_,psi_cache) schedule(static)
                      do i2 = 1, sub_n
                        do i1 = 1, sub_n
                          pot_sub(i1,i2) = poten_(psi_cache(isym,jind)%ktau_idx(i1,ktau),psi_cache(isym,jind)%ktau_idx(i2,ktau))
                        enddo
                      enddo
+                     !$omp end parallel do
                      call dgemm('T','N',Nentries,sub_n,sub_n,alpha,psi_cache(isym,jind)%psi(1,1,ktau),ncontr_t,&
                                  pot_sub,ncontr_t,beta0,mat_t,Nentries)
                      call dgemm('N','N',Nentries,Nentries,sub_n,alpha,mat_t,Nentries,&
@@ -4635,11 +4642,13 @@ contains
                      ktau = 2*k+itau
                      sub_n = psi_cache(isym,jind)%ktau_nnz(ktau)
                      if (sub_n < 1) cycle
+                     !$omp parallel do private(i1,i2) shared(pot_sub,poten_,psi_cache) schedule(static)
                      do i2 = 1, sub_n
                        do i1 = 1, sub_n
                          pot_sub(i1,i2) = poten_(psi_cache(isym,jind)%ktau_idx(i1,ktau),psi_cache(isym,jind)%ktau_idx(i2,ktau))
                        enddo
                      enddo
+                     !$omp end parallel do
                      call dgemm('T','N',Nentries,sub_n,sub_n,alpha,psi_cache(isym,jind)%psi(1,1,ktau),ncontr_t,&
                                  pot_sub,ncontr_t,beta0,mat_t,Nentries)
                      call dgemm('N','N',Nentries,Nentries,sub_n,alpha,mat_t,Nentries,&

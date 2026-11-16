@@ -1070,7 +1070,7 @@ contains
     integer(ik)              :: batch_end_ilevel, nbatch_stream, ncols_stream, ndegF_
     logical,     allocatable :: active_low(:)
     integer(ik), allocatable :: ilevel_to_col(:), batch_levels(:)
-    real(rk),    allocatable :: half_tm_batch(:,:,:), half_tm_sym(:,:,:,:,:)
+    real(rk),    allocatable :: half_tm_batch(:,:,:), half_tm_sym(:,:,:,:,:), half_ls_sym(:,:,:,:)
     !
     integer(ik), allocatable :: istored(:),isave(:),isaved(:),iID(:)
     integer(ik), allocatable :: nlevelsG(:,:),ram_size(:,:),ilevelsG(:,:),iram(:,:)
@@ -1842,6 +1842,10 @@ contains
       allocate(half_tm_sym(max(nsizemax,1_ik), 3, sym%Maxdegen, sym%Maxdegen, Nrepresen), stat=info)
       call ArrayStart('half_tm_sym', info, size(half_tm_sym), kind(half_tm_sym))
       half_tm_sym = 0.0_rk
+    elseif (trim(intensity%action)=='ABSORPTION') then
+      allocate(half_ls_sym(max(nsizemax,1_ik), nJ, sym%Maxdegen, sym%Maxdegen), stat=info)
+      call ArrayStart('half_ls_sym', info, size(half_ls_sym), kind(half_ls_sym))
+      half_ls_sym = 0.0_rk
     endif
     !
     if (stream_tm) then
@@ -2206,6 +2210,37 @@ contains
           enddo
         enddo
         !$omp end parallel do
+      elseif (trim(intensity%action)=='ABSORPTION') then
+        igammaF = igamma_pair(igammaI)
+        ndegF_ = sym%degen(igammaF)
+        half_ls_sym = 0.0_rk
+        !$omp parallel do private(indF,jF,dimenF,irootF,irow,ib,iterm,nelem,ielem,isrootF,idegF,idegI,dtemp0) &
+        !$omp& shared(half_ls_sym,half_linestr,bset_contr,ijterm,ndegF_,ndegI,igammaF,nJ,Jval,jI) schedule(dynamic,1)
+        do indF = 1, nJ
+          jF = Jval(indF)
+          if (abs(jI - jF) > 1 .or. jI + jF == 0) cycle
+          dimenF = bset_contr(indF)%Maxcontracts
+          do irootF = 1, dimenF
+            irow  = bset_contr(indF)%icontr2icase(irootF, 1)
+            ib    = bset_contr(indF)%icontr2icase(irootF, 2)
+            nelem = bset_contr(indF)%irr(igammaF)%N(irow)
+            if (nelem <= 0) cycle
+            iterm = ijterm(indF)%kmat(irow, igammaF)
+            do ielem = 1, nelem
+              isrootF = iterm + ielem
+              do idegF = 1, ndegF_
+                dtemp0 = bset_contr(indF)%irr(igammaF)%repres(isrootF, idegF, ib)
+                if (dtemp0 == 0.0_rk) cycle
+                do idegI = 1, ndegI
+                  half_ls_sym(isrootF, indF, idegI, idegF) = &
+                    half_ls_sym(isrootF, indF, idegI, idegF) + &
+                    half_linestr(irootF, indF, idegI, 1) * dtemp0
+                enddo
+              enddo
+            enddo
+          enddo
+        enddo
+        !$omp end parallel do
       endif
       !
       A_einst_cache = -1.0_rk
@@ -2213,7 +2248,7 @@ contains
       !
       ! Loop over final states
       !
-      !$omp parallel private(vecF,vec_,alloc_p) reduction(max:max_intens_state) shared(A_einst_cache,nu_if_cache,half_tm_sym)
+      !$omp parallel private(vecF,vec_,alloc_p) reduction(max:max_intens_state) shared(A_einst_cache,nu_if_cache,half_tm_sym,half_ls_sym)
       allocate(vecF(nsizemax),vec_(dimenmax),stat = alloc_p)
       if (alloc_p/=0) then
           write (out,"(' dipole: ',i9,' trying to allocate array -vecF')") alloc_p
@@ -2308,107 +2343,25 @@ contains
              !
              linestr_deg = 0
              !
-             Idegs_loop: do idegF = 1, ndegF
-                !
-                if (intensity%reduced.and.idegF/=1) cycle
-                !
-                !if (.not.vector_diagonal) then
-                   !
-                   vec_ = 0
-                   !
-                   !omp parallel do private(irootF,irow,ib,iterm,nelem,dtemp0,ielem,isrootF) shared(vec_) schedule(static)
-                   do irootF = 1,dimenF
-                      !
-                      irow = bset_contr(indF)%icontr2icase(irootF,1)
-                      ib   = bset_contr(indF)%icontr2icase(irootF,2)
-                      !
-                      !icontrF = bset_contr(indF)%iroot_correlat_j0(irootF)
-                      !
-                      iterm = ijterm(indF)%kmat(irow,igammaF)
-                      !
-                      nelem = bset_contr(indF)%irr(igammaF)%N(irow)
-                      !
-                      dtemp0 = 0
-                      !
-                      do ielem = 1,nelem
-                         !
-                         isrootF = iterm+ielem 
-                         !
-                         dtemp0 = dtemp0 + vecF(isrootF)*bset_contr(indF)%irr(igammaF)%repres(isrootF,idegF,ib)
-                         !
-                      enddo
-                      !
-                      !else
-                      !   !
-                      !   isrootF = eigen(ilevelF)%icoeff
-                      !   !
-                      !   if (isrootF-iterm<1.or.isrootF-iterm>nelem) cycle
-                      !   !
-                      !   dtemp0 = vecF(isrootF)*bset_contr(indF)%irr(igammaF)%repres(isrootF,idegF,ib)
-                      !   !
-                      !endif 
-                      !
-                      vec_(irootF) = dtemp0
-                      !
-                   enddo
-                   !omp end parallel do
-                   !
-                   Fdegs_loop: do idegI = 1,ndegI
-                     !
-                     !if (intensity%reduced.and.ndegF/=1.and.ndegI/=1.and.idegI/=1) cycle
-                     !
-                     call degeneracy_filter(igammaI,igammaF,idegI,idegF,passed)
-                     !
-                     if (.not.passed) cycle
-                     !
-                     ! complete the line strength 
-                     !
-                     linestr_deg(idegI,idegF) = ddot(dimenF,half_linestr(1:dimenF,indF,idegI,1),1,vec_(1:dimenF),1)
-                     !
-                   end do Fdegs_loop
-                   !
-                !else 
-                !   !
-                !   !omp parallel do private(irootF,idegi,hf_ls,irow,ib,iterm,dtemp0,nelem,ielem,isrootF) shared(vec) schedule(static)
-                !   do irootF = 1,dimenF
-                !      !
-                !      do idegI = 1,ndegI
-                !        !
-                !        call degeneracy_filter(igammaI,igammaF,idegI,idegF,passed)
-                !        !
-                !        if (.not.passed) cycle
-                !        !
-                !        linestr = half_linestr(irootF,indF,idegI,1)
-                !        !
-                !        if (abs(linestr)<intensity%threshold%linestrength) cycle
-                !        !
-                !        irow = bset_contr(indF)%icontr2icase(irootF,1)
-                !        ib   = bset_contr(indF)%icontr2icase(irootF,2)
-                !        !
-                !        !icontrF = bset_contr(indF)%iroot_correlat_j0(irootF)
-                !        !
-                !        iterm = ijterm(indF)%kmat(irow,igammaF)
-                !        !
-                !        nelem = bset_contr(indF)%irr(igammaF)%N(irow)
-                !        !
-                !        dtemp0 = 0
-                !        !
-                !        isrootF = eigen(ilevelF)%icoeff
-                !        !
-                !        if (isrootF-iterm<1.or.isrootF-iterm>nelem) cycle
-                !        !
-                !        dtemp0 = vecF(isrootF)*bset_contr(indF)%irr(igammaF)%repres(isrootF,idegF,ib)
-                !        !                        
-                !        linestr_deg(idegI,idegF) = linestr_deg(idegI,idegF) + dtemp0*linestr
-                !        !
-                !     enddo
-                !     !
-                !   enddo
-                !   !omp end parallel do  
-                !   !
-                !endif
-                !
-             end do Idegs_loop
+             if (nsizeF > 0) then
+               Idegs_loop: do idegF = 1, ndegF
+                  !
+                  if (intensity%reduced.and.idegF/=1) cycle
+                  !
+                  Fdegs_loop: do idegI = 1,ndegI
+                    !
+                    call degeneracy_filter(igammaI,igammaF,idegI,idegF,passed)
+                    !
+                    if (.not.passed) cycle
+                    !
+                    ! complete the line strength using pre-folded symmetrised half_ls_sym
+                    !
+                    linestr_deg(idegI,idegF) = ddot(nsizeF,half_ls_sym(1,indF,idegI,idegF),1,vecF(1),1)
+                    !
+                  end do Fdegs_loop
+                  !
+               end do Idegs_loop
+             endif
              !
              !call TimerStop('Linestrength')
              !
@@ -2817,6 +2770,10 @@ contains
     if (allocated(half_tm_sym)) then
       deallocate(half_tm_sym)
       call ArrayStop('half_tm_sym')
+    endif
+    if (allocated(half_ls_sym)) then
+      deallocate(half_ls_sym)
+      call ArrayStop('half_ls_sym')
     endif
     if (allocated(active_low)) deallocate(active_low)
     if (allocated(ilevel_to_col)) deallocate(ilevel_to_col)
