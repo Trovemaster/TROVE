@@ -23079,6 +23079,11 @@ end subroutine check_read_save_none
          write(unitfname,"('Numerov basis set # ',i6)") nu_i
          call IOStart(trim(unitfname),io_slot)
          !
+         allocate(func(0:npoints,0:bs%Size),dfunc(0:npoints,0:bs%Size),stat=alloc)
+         do vl = 0,bs%Size
+            read (io_slot,rec=vl+1) (func(k,vl),k=0,npoints),(dfunc(k,vl),k=0,npoints)
+         enddo
+         !
          !$omp parallel private(phivphi_t,phil,phir,dphil,dphir,alloc_p,phil_leg,phir_leg,&
          !$omp& phil_sin,phir_sin,dphil_leg,dphir_leg)
          allocate (phivphi_t(0:npoints),phil(0:npoints),phir(0:npoints),dphil(0:npoints),dphir(0:npoints),&
@@ -23092,7 +23097,8 @@ end subroutine check_read_save_none
          !$omp do private(vl,nl,krot1,k_l,vr,nr,krot2,k_r,Tcoeff,iterm,k1,k2,imu,mat_t) schedule(dynamic)
          do vl = 0,bs%Size
             !
-            read (io_slot,rec=vl+1) (phil_leg(k),k=0,npoints),(dphil_leg(k),k=0,npoints)
+            phil_leg(0:npoints)  = func(0:npoints,vl)
+            dphil_leg(0:npoints) = dfunc(0:npoints,vl)
             !
             krot1 = mod(vl,kmax+1)
             nl = (vl-krot1)/(kmax+1)
@@ -23108,12 +23114,13 @@ end subroutine check_read_save_none
             !
             do vr = 0,bs%Size
                 !
-                read (io_slot,rec=vr+1) (phir_leg(k),k=0,npoints),(dphir_leg(k),k=0,npoints)
-                !
                 krot2 = mod(vr,kmax+1)
                 nr = (vr-krot2)/(kmax+1)
                 !
                 if (abs(krot1-krot2)>2) cycle
+                !
+                phir_leg(0:npoints)  = func(0:npoints,vr)
+                dphir_leg(0:npoints) = dfunc(0:npoints,vr)
                 !
                 k_r = 0 ; if (krot2>0) k_r = 1
                 !
@@ -23412,7 +23419,7 @@ end subroutine check_read_save_none
          deallocate (phivphi_t,phil,phir,dphil,dphir,phil_leg,phir_leg,phil_sin,phir_sin,dphil_leg,dphir_leg)
          !$omp end parallel
          ! 
-         deallocate(frho,sinrho,cosrho)
+         deallocate(frho,sinrho,cosrho,func,dfunc)
          !  
     end subroutine calc_rho_1d_matrix_elements_sinrho_polynomials
 
